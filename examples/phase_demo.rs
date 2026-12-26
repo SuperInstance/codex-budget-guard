@@ -1,8 +1,10 @@
 /// Example: Phase detection visualization.
 ///
-/// Shows how conservation-checker's `PreTransition` / `Transitioning`
-/// phases map to budget depletion warnings in real time.
-use codex_budget_guard::{BudgetAction, BudgetConfig, BudgetGuard, Phase};
+/// Shows how the `PreTransition` / `Transitioning` phases follow the share
+/// of a budget that is used.
+use codex_budget_guard::{
+    BudgetAction, BudgetConfig, BudgetGuard, BudgetPeriod, BudgetSnapshot, Phase,
+};
 
 const SPENDING_PATTERN: &[u64] = &[
     2_000,  // turn 1: baseline
@@ -28,9 +30,11 @@ fn main() {
 
     for (i, &spend) in SPENDING_PATTERN.iter().enumerate() {
         let action = guard.record(spend, "gpt-5-codex").unwrap();
-        let daily_remaining = guard.checker().current_value("daily");
-        let daily_phase = guard.checker().phase("daily");
-        let drift = guard.checker().drift_rate("daily");
+        let daily_remaining = guard.remaining(BudgetPeriod::Daily).unwrap_or(0.0);
+        let snapshot: BudgetSnapshot =
+            serde_json::from_str(&guard.snapshot_json().unwrap()).unwrap();
+        let daily_phase = snapshot.periods["daily"].phase;
+        let drift = snapshot.periods["daily"].drift_rate;
 
         let phase_icon = match daily_phase {
             Phase::Stable => "✅",
@@ -59,7 +63,6 @@ fn main() {
 
     println!("\n--- Key takeaways ---");
     println!("• Stable → Budget well within limits, full speed ahead");
-    println!("• PreTransition → Spending accelerating, consider downgrade");
-    println!("• Transitioning → Critical depletion rate, immediate action needed");
-    println!("• Resolving → Was critical but recovering, hold throttle");
+    println!("• PreTransition → 75% used, one rung down");
+    println!("• Transitioning → 90% used, cheapest model");
 }

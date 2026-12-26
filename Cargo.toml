@@ -1,14 +1,15 @@
 [package]
 name = "codex-budget-guard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+exclude = ["AGENT.md", "memory/", ".github/"]
 license = "MIT"
-description = "Budget enforcement for OpenAI Codex CLI — daily/weekly/monthly token limits, phase detection, auto-throttle, and Serde auditing snapshots."
+description = "Budget enforcement for OpenAI Codex CLI — daily/weekly/monthly token limits, cheaper-model suggestions and Serde audit snapshots."
 repository = "https://github.com/SuperInstance/codex-budget-guard"
 keywords = ["codex", "token", "budget", "conservation", "throttle"]
 
 [dependencies]
-conservation-checker = { path = "/tmp/codex-conservation-checker", features = ["serde"] }
+conservation-checker = { version = "0.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
