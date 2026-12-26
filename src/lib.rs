@@ -2,42 +2,37 @@
 //!
 //! Budget enforcement for [OpenAI Codex CLI](https://github.com/openai/codex).
 //!
-//! Tracks token spending across daily, weekly, and monthly windows using
-//! [conservation-checker](https://crates.io/crates/conservation-checker)'s
-//! one-sided conservation law engine. When a budget approaches its limit:
+//! Tracks token spending in daily, weekly and monthly windows. A window starts
+//! when the guard is created and renews by itself after 1, 7 or 30 days.
 //!
-//! 1. **Phase detection** warns you that spending is accelerating
-//!    (`PreTransition` → `Transitioning`)
-//! 2. **Auto-throttle** downgrades the model capability (e.g. GPT-5 → GPT-4o → GPT-4.1-mini)
-//!    as budget depletion gets critical
-//! 3. **Serde snapshots** checkpoint spending for audit, billing, or recovery
+//! * Halt: any one budget is used up (its limit plus the tolerance).
+//! * Throttle: from 75% used, a cheaper model from the ladder is suggested;
+//!   from 90%, the cheapest one.
+//!
+//! The guard only advises. Your code must act on the answer.
 //!
 //! ## Quick start
 //!
-//! ```ignore
-//! use codex_budget_guard::{BudgetGuard, BudgetConfig, BudgetPeriod};
+//! ```
+//! use codex_budget_guard::{BudgetAction, BudgetConfig, BudgetGuard};
 //!
 //! let config = BudgetConfig::builder()
-//!     .daily(500_000)       // 500K tokens/day max
-//!     .weekly(2_500_000)    // 2.5M tokens/week max
-//!     .monthly(10_000_000)  // 10M tokens/month max
+//!     .daily(500_000)
+//!     .weekly(2_500_000)
+//!     .monthly(10_000_000)
 //!     .build();
-//!
 //! let mut guard = BudgetGuard::new("my-codex-session", config);
 //!
 //! // After each API call, report token usage:
 //! guard.record(1200, "gpt-5-codex").unwrap();
 //!
-//! // Before the next call, check what to do:
-//! let action = guard.recommend_action();
-//! match action {
+//! match guard.recommend_action() {
 //!     BudgetAction::Proceed(model) => println!("Use model: {model}"),
 //!     BudgetAction::Throttle(model) => println!("Throttled to: {model}"),
 //!     BudgetAction::Halt => println!("Budget exhausted!"),
 //! }
 //! ```
 
-use conservation_checker::ConservationChecker;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -58,6 +53,9 @@ pub enum BudgetError {
     /// I/O error during file operations.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// A limit or tolerance that is not a finite number cannot be saved.
+    #[error("budget period '{0}' has a limit that is not a finite number")]
+    NotFinite(String),
 }
 
 // ── Budget types ──────────────────────────────────────────────────────────────
@@ -86,6 +84,17 @@ impl BudgetPeriod {
     pub fn labels() -> [&'static str; 3] {
         ["daily", "weekly", "monthly"]
     }
+
+    const ALL: [BudgetPeriod; 3] = [Self::Daily, Self::Weekly, Self::Monthly];
+
+    fn length_ms(self) -> i64 {
+        const DAY: i64 = 86_400_000;
+        match self {
+            BudgetPeriod::Daily => DAY,
+            BudgetPeriod::Weekly => 7 * DAY,
+            BudgetPeriod::Monthly => 30 * DAY,
+        }
+    }
 }
 
 /// Configuration for token budget limits across time windows.
@@ -107,8 +116,8 @@ pub struct BudgetConfig {
     /// depletion reaches critical phases, the guard steps down this ladder.
     #[serde(default = "default_throttle_ladder")]
     pub throttle_ladder: Vec<String>,
-    /// Minimum number of records before phase analysis produces actionable
-    /// results. Prevents false positives on cold starts.
+    /// Number of `record()` calls before a cheaper model is suggested. It does
+    /// not delay `Halt`. Default: 0.
     #[serde(default = "default_warmup_records")]
     pub warmup_records: usize,
 }
@@ -123,7 +132,7 @@ fn default_throttle_ladder() -> Vec<String> {
 }
 
 fn default_warmup_records() -> usize {
-    5
+    0
 }
 
 impl Default for BudgetConfig {
@@ -176,8 +185,7 @@ impl BudgetConfigBuilder {
         self.throttle_ladder = Some(ladder);
         self
     }
-    /// Set the minimum number of records before phase analysis produces actionable
-    /// results. Prevents false positives on cold starts.
+    /// Set the number of records before a cheaper model is suggested.
     pub fn warmup_records(mut self, n: usize) -> Self {
         self.warmup_records = Some(n);
         self
@@ -201,10 +209,6 @@ impl BudgetConfig {
         BudgetConfigBuilder::default()
     }
 
-    /// Compute absolute tolerance in tokens for a given limit.
-    fn tolerance_for(&self, limit: f64) -> f64 {
-        limit * self.tolerance
-    }
 }
 
 // ── Suggested action ──────────────────────────────────────────────────────────
@@ -214,9 +218,9 @@ impl BudgetConfig {
 pub enum BudgetAction {
     /// Budget healthy. Use the originally-requested model slug.
     Proceed(String),
-    /// Budget approaching depletion. Downgrade to a cheaper model.
+    /// 75% or more of a budget is used. Use this model.
     Throttle(String),
-    /// All budget windows exhausted. Should block further requests.
+    /// At least one budget is used up. Should block further requests.
     Halt,
 }
 
@@ -251,10 +255,13 @@ pub struct PeriodSnapshot {
     pub remaining: f64,
     /// Whether the budget is currently violated.
     pub violated: bool,
-    /// Current phase of this period.
+    /// `Stable`, `PreTransition` (75% used) or `Transitioning` (90% used).
     pub phase: Phase,
-    /// Drift rate (tokens per record).
+    /// Change in remaining tokens per record (zero or negative).
     pub drift_rate: f64,
+    /// When the current window began (Unix millis). Older snapshots lack it.
+    #[serde(default)]
+    pub window_start_ms: Option<i64>,
 }
 
 // ── Spending record ───────────────────────────────────────────────────────────
@@ -272,12 +279,7 @@ pub struct SpendingRecord {
 
 // ── BudgetGuard ───────────────────────────────────────────────────────────────
 
-/// Token budget enforcer for Codex CLI sessions.
-///
-/// Uses `conservation-checker` internally to track one-sided conservation of
-/// daily, weekly, and monthly token budgets. Detects spending phases
-/// (`Stable`, `PreTransition`, `Transitioning`, `Resolving`) and recommends
-/// automated model downgrades when budget depletion accelerates.
+/// Token budget guard for Codex CLI sessions.
 ///
 /// ## Audit snapshots
 ///
@@ -289,8 +291,8 @@ pub struct BudgetGuard {
     session_id: String,
     /// Configuration for budget limits.
     config: BudgetConfig,
-    /// Underlying conservation checker tracking token budgets.
-    checker: ConservationChecker,
+    /// Spending in the current window of each configured period.
+    windows: Vec<Window>,
     /// Number of `record()` calls so far.
     record_count: usize,
     /// Cumulative tokens spent across all periods.
@@ -303,40 +305,83 @@ pub struct BudgetGuard {
     history: Vec<SpendingRecord>,
 }
 
+#[derive(Clone, Copy)]
+struct Window {
+    period: BudgetPeriod,
+    limit: f64,
+    used: f64,
+    records: usize,
+    start_ms: i64,
+}
+
+impl Window {
+    /// The window as it stands at `now_ms`, renewed if its time has passed.
+    fn at(mut self, now_ms: i64) -> Self {
+        let length = self.period.length_ms();
+        let passed = now_ms.saturating_sub(self.start_ms);
+        if passed >= length {
+            self.start_ms = self.start_ms.saturating_add(passed - passed % length);
+            self.used = 0.0;
+            self.records = 0;
+        }
+        self
+    }
+
+    fn cap(&self, tolerance: f64) -> f64 {
+        self.limit + self.limit * tolerance
+    }
+
+    /// Written so that a limit that is not a number counts as used up.
+    fn exhausted(&self, tolerance: f64) -> bool {
+        !matches!(
+            self.used.partial_cmp(&self.cap(tolerance)),
+            Some(std::cmp::Ordering::Less)
+        )
+    }
+
+    fn phase(&self) -> Phase {
+        if self.used >= 0.9 * self.limit {
+            Phase::Transitioning
+        } else if self.used >= 0.75 * self.limit {
+            Phase::PreTransition
+        } else {
+            Phase::Stable
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
 impl BudgetGuard {
     /// Create a new budget guard for a session.
     ///
-    /// Registers daily, weekly, and monthly tracking windows based on
-    /// `config`. Each period starts with its full token allowance.
+    /// Each configured period starts now with its full allowance.
     pub fn new(session_id: impl Into<String>, config: BudgetConfig) -> Self {
-        let session_id = session_id.into();
-        let mut checker = ConservationChecker::new();
-
-        // Register budget periods as conservation quantities using token
-        // limits as the initial "value" — we track remaining tokens.
+        let now = now_ms();
+        let windows = BudgetPeriod::ALL
+            .into_iter()
+            .filter_map(|period| {
+                Some(Window {
+                    period,
+                    limit: config.limit_for_period(period)?,
+                    used: 0.0,
+                    records: 0,
+                    start_ms: now,
+                })
+            })
+            .collect();
         let active_model = config
             .throttle_ladder
             .first()
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
 
-        if let Some(limit) = config.daily {
-            let tol = config.tolerance_for(limit);
-            checker.register(BudgetPeriod::Daily.label(), limit, tol);
-        }
-        if let Some(limit) = config.weekly {
-            let tol = config.tolerance_for(limit);
-            checker.register(BudgetPeriod::Weekly.label(), limit, tol);
-        }
-        if let Some(limit) = config.monthly {
-            let tol = config.tolerance_for(limit);
-            checker.register(BudgetPeriod::Monthly.label(), limit, tol);
-        }
-
         Self {
-            session_id,
+            session_id: session_id.into(),
             config,
-            checker,
+            windows,
             record_count: 0,
             cumulative_total: 0.0,
             throttle_level: 0,
@@ -347,29 +392,28 @@ impl BudgetGuard {
 
     /// Restore a `BudgetGuard` from a previously saved `BudgetSnapshot`.
     ///
-    /// This is useful for resuming budget tracking across sessions (e.g.
-    /// after a restart or crash).
+    /// Limits and tolerance come from `config`; spending comes from the
+    /// snapshot. A window whose time has passed starts empty.
     pub fn from_snapshot(snapshot: BudgetSnapshot, config: BudgetConfig) -> Self {
-        let mut checker = ConservationChecker::new();
-        for (period_label, ps) in &snapshot.periods {
-            checker.register(period_label.clone(), ps.limit, 0.0);
-            checker.update(period_label, ps.remaining);
+        let mut guard = Self::new(snapshot.session_id, config);
+        for window in &mut guard.windows {
+            match snapshot.periods.get(window.period.label()) {
+                Some(saved) => {
+                    window.used = saved.consumed.max(0.0);
+                    window.start_ms = saved.window_start_ms.unwrap_or(snapshot.timestamp_ms);
+                }
+                None => window.start_ms = now_ms(),
+            }
         }
-        Self {
-            session_id: snapshot.session_id,
-            config,
-            checker,
-            record_count: 0,
-            cumulative_total: snapshot.cumulative_total,
-            throttle_level: snapshot.throttle_level,
-            active_model: snapshot.active_model,
-            history: Vec::new(),
-        }
+        guard.cumulative_total = snapshot.cumulative_total;
+        guard.throttle_level = snapshot.throttle_level;
+        guard.active_model = snapshot.active_model;
+        guard
     }
 
     /// Record token usage for an API call.
     ///
-    /// Decreases remaining budget in each active period by `tokens`.
+    /// Adds `tokens` to every configured period.
     /// Call this after each API response completes with the returned
     /// `TokenUsage.total_tokens`.
     ///
@@ -379,99 +423,85 @@ impl BudgetGuard {
     ///
     /// Returns `BudgetError::NotRegistered` if no budgets are configured.
     pub fn record(&mut self, tokens: u64, model: &str) -> Result<BudgetAction, BudgetError> {
+        if self.windows.is_empty() {
+            return Err(BudgetError::NotRegistered("no budget periods".into()));
+        }
         let tokens = tokens as f64;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
 
         self.record_count += 1;
         self.cumulative_total += tokens;
         self.active_model = model.to_string();
-
-        // Record to history
         self.history.push(SpendingRecord {
-            timestamp_ms: now_ms,
+            timestamp_ms: now,
             tokens,
             model: model.to_string(),
         });
 
-        // Update each registered budget period with remaining tokens
-        let registered = self.checker.registered();
-        if registered.is_empty() {
-            return Err(BudgetError::NotRegistered("no budget periods".into()));
+        for window in &mut self.windows {
+            *window = window.at(now);
+            window.used += tokens;
+            window.records += 1;
         }
 
-        for period_label in &registered {
-            let current = self.checker.current_value(period_label);
-            let remaining = current - tokens;
-            self.checker.update(period_label, remaining);
-        }
+        let action = self.recommend_action();
+        self.throttle_level = match &action {
+            BudgetAction::Throttle(next) => self.rung(next).unwrap_or(0),
+            BudgetAction::Proceed(model) => self.rung(model).unwrap_or(0),
+            BudgetAction::Halt => self.throttle_level,
+        };
+        Ok(action)
+    }
 
-        // Take a snapshot for phase detection
-        self.checker.snapshot();
-
-        Ok(self.recommend_action())
+    fn rung(&self, model: &str) -> Option<usize> {
+        self.config.throttle_ladder.iter().position(|m| m == model)
     }
 
     /// Determine the recommended action based on current budget state.
     ///
-    /// Examines all budget periods, finds the worst phase, and returns a
-    /// `BudgetAction`:
+    /// - Any budget used up (limit plus tolerance) → `Halt`
+    /// - Any budget 90% used → `Throttle` to the last model of the ladder
+    /// - Any budget 75% used → `Throttle` one rung below the current model
+    /// - Otherwise → `Proceed` with the current model
     ///
-    /// - All periods `Stable` → `Proceed` with the requested model
-    /// - Any `PreTransition` or `Transitioning` → potentially `Throttle`
-    /// - All budgets exhausted → `Halt`
+    /// A current model that is not on the ladder counts as the first rung.
     pub fn recommend_action(&self) -> BudgetAction {
-        let registered = self.checker.registered();
-
-        // Check if any period is fully exhausted
-        let all_exhausted = registered.iter().all(|label| {
-            self.checker.current_value(label) <= 0.0
-        });
-        if all_exhausted {
+        let now = now_ms();
+        let tolerance = self.config.tolerance;
+        let windows: Vec<Window> = self.windows.iter().map(|w| w.at(now)).collect();
+        if windows.iter().any(|w| w.exhausted(tolerance)) {
             return BudgetAction::Halt;
         }
+        let phases = || windows.iter().map(Window::phase);
+        let ladder = &self.config.throttle_ladder;
+        let next = if self.record_count < self.config.warmup_records {
+            None
+        } else if phases().any(|p| p == Phase::Transitioning) {
+            ladder.last()
+        } else if phases().any(|p| p == Phase::PreTransition) {
+            let current = self.rung(&self.active_model).unwrap_or(0);
+            ladder.get(current + 1).or_else(|| ladder.last())
+        } else {
+            None
+        };
+        match next {
+            Some(model) => BudgetAction::Throttle(model.clone()),
+            None => BudgetAction::Proceed(self.active_model.clone()),
+        }
+    }
 
-        // Find the most severe phase across all periods
-        let worst_phase = registered
+    /// Tokens used in the current window, or `None` if not configured.
+    pub fn used(&self, period: BudgetPeriod) -> Option<f64> {
+        self.windows
             .iter()
-            .map(|label| self.checker.phase(label))
-            .max_by_key(|p| phase_severity(*p))
-            .unwrap_or(Phase::Stable);
+            .find(|w| w.period == period)
+            .map(|w| w.at(now_ms()).used)
+    }
 
-        // Not enough data yet? Proceed.
-        if self.record_count < self.config.warmup_records {
-            return BudgetAction::Proceed(self.active_model.clone());
-        }
-
-        match worst_phase {
-            Phase::Transitioning => {
-                // Budgets are depleting fast. Step down the throttle ladder.
-                let next_level = (self.throttle_level + 1).min(self.config.throttle_ladder.len());
-                let model = self.config.throttle_ladder
-                    .get(next_level.min(self.config.throttle_ladder.len().saturating_sub(1)))
-                    .cloned()
-                    .unwrap_or_else(|| self.active_model.clone());
-                BudgetAction::Throttle(model)
-            }
-            Phase::PreTransition => {
-                // Spending is accelerating. Conservative downgrade.
-                if self.throttle_level < self.config.throttle_ladder.len() {
-                    let model = self.config.throttle_ladder
-                        .get(self.throttle_level)
-                        .cloned()
-                        .unwrap_or_else(|| self.active_model.clone());
-                    BudgetAction::Throttle(model)
-                } else {
-                    BudgetAction::Proceed(self.active_model.clone())
-                }
-            }
-            Phase::Resolving => {
-                // Was violating but recovering. Stay at current level.
-                BudgetAction::Proceed(self.active_model.clone())
-            }
-            Phase::Stable => {
-                BudgetAction::Proceed(self.active_model.clone())
-            }
-        }
+    /// Tokens left before the limit (not counting tolerance), at least zero.
+    pub fn remaining(&self, period: BudgetPeriod) -> Option<f64> {
+        let limit = self.config.limit_for_period(period)?;
+        self.used(period).map(|used| (limit - used).max(0.0))
     }
 
     /// Generate a Serde audit snapshot of all budget state.
@@ -481,26 +511,35 @@ impl BudgetGuard {
     /// billing, or recovery.
     pub fn snapshot_json(&self) -> Result<String, BudgetError> {
         let mut periods = BTreeMap::new();
+        let now = now_ms();
+        let tolerance = self.config.tolerance;
 
-        for label in self.checker.registered() {
-            let limit = self.checker.initial_value(&label);
-            let consumed = limit - self.checker.current_value(&label);
+        for window in self.windows.iter().map(|w| w.at(now)) {
+            let label = window.period.label().to_string();
+            if !window.cap(tolerance).is_finite() {
+                return Err(BudgetError::NotFinite(label));
+            }
             periods.insert(
-                label.clone(),
+                label,
                 PeriodSnapshot {
-                    limit,
-                    consumed: consumed.max(0.0),
-                    remaining: self.checker.current_value(&label).max(0.0),
-                    violated: !self.checker.is_conserved(&label),
-                    phase: self.checker.phase(&label),
-                    drift_rate: self.checker.drift_rate(&label),
+                    limit: window.limit,
+                    consumed: window.used,
+                    remaining: (window.limit - window.used).max(0.0),
+                    violated: window.used > window.cap(tolerance),
+                    phase: window.phase(),
+                    drift_rate: if window.records == 0 {
+                        0.0
+                    } else {
+                        -window.used / window.records as f64
+                    },
+                    window_start_ms: Some(window.start_ms),
                 },
             );
         }
 
         let snapshot = BudgetSnapshot {
             session_id: self.session_id.clone(),
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            timestamp_ms: now,
             periods,
             cumulative_total: self.cumulative_total,
             throttle_level: self.throttle_level,
@@ -510,35 +549,21 @@ impl BudgetGuard {
         Ok(serde_json::to_string_pretty(&snapshot)?)
     }
 
-    /// Reset a budget period to its full allowance (e.g. at the start of a new day/week/month).
-    ///
-    /// Uses `reset_baseline` on the underlying conservation checker, which
-    /// effectively clears any violation for that period.
+    /// Start a new window for a period now, with its full allowance.
     ///
     /// # Errors
     ///
-    /// Returns `BudgetError::NotRegistered` if the period label doesn't exist.
+    /// Returns `BudgetError::NotRegistered` if the period is not configured.
     pub fn reset_period(&mut self, period: BudgetPeriod) -> Result<(), BudgetError> {
-        let label = period.label();
-        let limit = self
-            .config
-            .limit_for_period(period)
-            .ok_or_else(|| BudgetError::NotRegistered(label.to_string()))?;
-
-        if !self.checker.registered().contains(&label.to_string()) {
-            return Err(BudgetError::NotRegistered(label.to_string()));
-        }
-
-        self.checker.deregister(label);
-        let tol = self.config.tolerance_for(limit);
-        self.checker.register(label, limit, tol);
-        self.checker.update(label, limit);
+        let window = self
+            .windows
+            .iter_mut()
+            .find(|w| w.period == period)
+            .ok_or_else(|| BudgetError::NotRegistered(period.label().to_string()))?;
+        window.used = 0.0;
+        window.records = 0;
+        window.start_ms = now_ms();
         Ok(())
-    }
-
-    /// Access the underlying conservation checker for advanced queries.
-    pub fn checker(&self) -> &ConservationChecker {
-        &self.checker
     }
 
     /// Total tokens recorded across all periods.
@@ -556,7 +581,7 @@ impl BudgetGuard {
         self.throttle_level
     }
 
-    /// Get spending history (most recent first).
+    /// Get spending history (oldest first).
     pub fn history(&self) -> &[SpendingRecord] {
         &self.history
     }
@@ -571,15 +596,6 @@ impl BudgetConfig {
             BudgetPeriod::Weekly => self.weekly,
             BudgetPeriod::Monthly => self.monthly,
         }
-    }
-}
-
-fn phase_severity(p: Phase) -> u8 {
-    match p {
-        Phase::Stable => 0,
-        Phase::PreTransition => 1,
-        Phase::Resolving => 1,
-        Phase::Transitioning => 2,
     }
 }
 
@@ -603,7 +619,7 @@ mod tests {
         assert_eq!(guard.cumulative_total(), 0.0);
         assert_eq!(guard.record_count(), 0);
         assert_eq!(guard.throttle_level(), 0);
-        assert_eq!(guard.checker().registered().len(), 3);
+        assert_eq!(guard.windows.len(), 3);
     }
 
     #[test]
@@ -614,7 +630,7 @@ mod tests {
         assert_eq!(guard.record_count(), 1);
 
         // daily remaining should be 1000 - 100 = 900
-        assert!((guard.checker().current_value("daily") - 900.0).abs() < 1e-9);
+        assert_eq!(guard.remaining(BudgetPeriod::Daily), Some(900.0));
     }
 
     #[test]
@@ -626,9 +642,9 @@ mod tests {
         assert_eq!(guard.cumulative_total(), 900.0);
 
         // daily: 1000 - 900 = 100 remaining
-        assert!((guard.checker().current_value("daily") - 100.0).abs() < 1e-9);
+        assert_eq!(guard.remaining(BudgetPeriod::Daily), Some(100.0));
         // weekly: 5000 - 900 = 4100
-        assert!((guard.checker().current_value("weekly") - 4100.0).abs() < 1e-9);
+        assert_eq!(guard.remaining(BudgetPeriod::Weekly), Some(4100.0));
     }
 
     #[test]
@@ -686,10 +702,10 @@ mod tests {
     fn reset_period_restores_allowance() {
         let mut guard = BudgetGuard::new("test", test_config());
         guard.record(900, "gpt-5-codex").unwrap();
-        assert!((guard.checker().current_value("daily") - 100.0).abs() < 1e-9);
+        assert_eq!(guard.remaining(BudgetPeriod::Daily), Some(100.0));
 
         guard.reset_period(BudgetPeriod::Daily).unwrap();
-        assert!((guard.checker().current_value("daily") - 1000.0).abs() < 1e-9);
+        assert_eq!(guard.remaining(BudgetPeriod::Daily), Some(1000.0));
     }
 
     #[test]
@@ -794,3 +810,28 @@ mod tests {
         assert!(result.is_err());
     }
 }
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn windows_renew_only_after_their_length() {
+        let window = Window {
+            period: BudgetPeriod::Daily,
+            limit: 10.0,
+            used: 4.0,
+            records: 1,
+            start_ms: 1000,
+        };
+        const DAY: i64 = 86_400_000;
+        assert_eq!(window.at(999 + DAY).used, 4.0);
+        assert_eq!(window.at(1000 + DAY).used, 0.0);
+        assert_eq!(window.at(5000 + 3 * DAY).start_ms, 1000 + 3 * DAY);
+        assert_eq!(window.at(0).used, 4.0);
+    }
+}
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
