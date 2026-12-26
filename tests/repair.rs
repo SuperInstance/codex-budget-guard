@@ -20,7 +20,10 @@ fn only_daily() -> BudgetConfig {
 #[test]
 fn one_exhausted_budget_halts() {
     let mut guard = BudgetGuard::new("s", config());
-    assert_eq!(guard.record(1000, "gpt-5-codex").unwrap(), BudgetAction::Halt);
+    assert_eq!(
+        guard.record(1000, "gpt-5-codex").unwrap(),
+        BudgetAction::Halt
+    );
 }
 
 #[test]
@@ -44,14 +47,18 @@ fn throttling_never_suggests_a_dearer_model() {
 fn a_day_old_spend_no_longer_counts_today() {
     let mut guard = BudgetGuard::new("s", only_daily());
     guard.record(1000, "gpt-5-codex").unwrap();
-    let mut json: serde_json::Value = serde_json::from_str(&guard.snapshot_json().unwrap()).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(&guard.snapshot_json().unwrap()).unwrap();
     let two_days_ago = json["timestamp_ms"].as_i64().unwrap() - 2 * 86_400_000;
     json["timestamp_ms"] = two_days_ago.into();
     for period in json["periods"].as_object_mut().unwrap().values_mut() {
         period["window_start_ms"] = two_days_ago.into();
     }
     let restored = BudgetGuard::from_snapshot(serde_json::from_value(json).unwrap(), only_daily());
-    assert!(matches!(restored.recommend_action(), BudgetAction::Proceed(_)));
+    assert!(matches!(
+        restored.recommend_action(),
+        BudgetAction::Proceed(_)
+    ));
 }
 
 #[test]

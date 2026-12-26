@@ -208,7 +208,6 @@ impl BudgetConfig {
     pub fn builder() -> BudgetConfigBuilder {
         BudgetConfigBuilder::default()
     }
-
 }
 
 // ── Suggested action ──────────────────────────────────────────────────────────
@@ -712,10 +711,7 @@ mod tests {
     fn custom_ladder_respected() {
         let config = BudgetConfig::builder()
             .daily(500) // larger budget
-            .throttle_ladder(vec![
-                "my-big-model".into(),
-                "my-small-model".into(),
-            ])
+            .throttle_ladder(vec!["my-big-model".into(), "my-small-model".into()])
             .warmup_records(1)
             .build();
         let mut guard = BudgetGuard::new("test", config);
@@ -728,10 +724,7 @@ mod tests {
 
         let config = BudgetConfig::builder()
             .daily(100)
-            .throttle_ladder(vec![
-                "my-big-model".into(),
-                "my-small-model".into(),
-            ])
+            .throttle_ladder(vec!["my-big-model".into(), "my-small-model".into()])
             .warmup_records(2) // need 2 records
             .build();
         let mut guard = BudgetGuard::new("test", config);
@@ -773,15 +766,21 @@ mod tests {
     #[test]
     fn no_budget_periods_returns_error() {
         let config = BudgetConfig::default();
-        let mut guard = BudgetGuard::new("test", BudgetConfig {
-            daily: None,
-            weekly: None,
-            monthly: None,
-            ..config
-        });
+        let mut guard = BudgetGuard::new(
+            "test",
+            BudgetConfig {
+                daily: None,
+                weekly: None,
+                monthly: None,
+                ..config
+            },
+        );
         let result = guard.record(100, "gpt-5-codex");
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("no budget periods"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no budget periods"));
     }
 
     #[test]
